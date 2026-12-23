@@ -12,40 +12,36 @@ export interface DetectionUploadResponse {
   centroid: { latitude: number; longitude: number };
 }
 
-export async function uploadAndDetectSpill(file: File): Promise<DetectionUploadResponse> {
+export async function uploadAndDetectSpill(
+  file: File,
+  sceneLat = 18.74,
+  sceneLon = 67.82
+): Promise<DetectionUploadResponse> {
   const formData = new FormData();
   formData.append('file', file);
+  formData.append('scene_lat', String(sceneLat));
+  formData.append('scene_lon', String(sceneLon));
 
-  const baseUrl = config.apiBaseUrl || 'http://localhost:8000/api/v1';
+  const baseUrl = (config.apiBaseUrl || 'http://127.0.0.1:8000/api/v1').replace(/\/$/, '');
 
-  try {
-    const res = await fetch(`${baseUrl}/detection/upload`, {
-      method: 'POST',
-      body: formData,
-    });
-    if (!res.ok) {
-      throw new Error(`Upload detection failed with status ${res.status}`);
-    }
-    return await res.json();
-  } catch (err) {
-    console.warn('Backend detection failed or offline, using fallback:', err);
-    return {
-      status: 'fallback',
-      model_type: 'client_fallback',
-      confidence: 91.5,
-      anomalyPixels: 1450,
-      estimatedArea: 14.8,
-      mask_url: '',
-      centroid: { latitude: 18.92, longitude: 72.83 }
-    };
+  const res = await fetch(`${baseUrl}/detection/upload`, {
+    method: 'POST',
+    body: formData,
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Detection failed (${res.status}): ${errText}`);
   }
+
+  return res.json();
 }
 
 export async function runSpillDetection(sceneId: string): Promise<any> {
   try {
     return await apiClient<any>(`/detection/run`, {
       method: 'POST',
-      body: JSON.stringify({ sceneId })
+      body: JSON.stringify({ sceneId }),
     });
   } catch {
     return { id: `det-new-${Date.now()}`, confidence: 0.9, sceneId };
@@ -56,8 +52,7 @@ export async function getDetection(id: string): Promise<any | null> {
   try {
     return await apiClient<any>(`/detection/${id}`);
   } catch {
-    const inc = mockIncidents.find(inc => inc.detection?.id === id);
+    const inc = mockIncidents.find((inc) => inc.detection?.id === id);
     return inc ? inc.detection : null;
   }
 }
-

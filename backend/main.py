@@ -1,18 +1,21 @@
 import base64
+import csv
 import io
+import math
 import os
 import zipfile
-import numpy as np
-from PIL import Image
 from pathlib import Path
-from fastapi import FastAPI, File, UploadFile
-from fastapi.responses import HTMLResponse
+
+import numpy as np
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from PIL import Image, UnidentifiedImageError
 
 try:
+    import segmentation_models_pytorch as smp
     import torch
     import torchvision.transforms as T
-    import segmentation_models_pytorch as smp
+
     TORCH_AVAILABLE = True
 except ImportError:
     torch = None
@@ -20,19 +23,30 @@ except ImportError:
     smp = None
     TORCH_AVAILABLE = False
 
-app = FastAPI(title="Ocean Sentinel Backend")
+app = FastAPI(title="Ocean Sentinel Intelligence API", version="2.0.0")
+
+# Restrict origins via env var in production (e.g., Vercel URL), default to local Vite/React dev servers
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000").split(",")
+    if origin.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_FILE = BASE_DIR / "unet_resnet34_best.pt"
 MODEL_DIR = BASE_DIR / "unet_resnet34_best"
+AIS_SAMPLE_PATH = BASE_DIR / "sample" / "ais_sample.csv"
+
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB limit
+PIXEL_RESOLUTION_METERS = 10.0  # Sentinel-1 IW GRD standard ~10m/pixel
 
 model = None
 device = "cpu"
@@ -43,250 +57,265 @@ if TORCH_AVAILABLE:
     transform = T.Compose([
         T.Resize((256, 256)),
         T.ToTensor(),
-        T.Normalize(mean=[0.485], std=[0.229])
+        T.Normalize(mean=[0.485], std=[0.229]),
     ])
     try:
-        # Package directory to .pt if needed for torch.load zip archive loader
         if not MODEL_FILE.exists() and MODEL_DIR.is_dir():
-            with zipfile.ZipFile(MODEL_FILE, 'w', compression=zipfile.ZIP_STORED) as zf:
-                for root, dirs, files in os.walk(MODEL_DIR):
+            with zipfile.ZipFile(MODEL_FILE, "w", compression=zipfile.ZIP_STORED) as zf:
+                for root, _, files in os.walk(MODEL_DIR):
                     for file in files:
                         full_path = os.path.join(root, file)
                         rel_path = os.path.relpath(full_path, MODEL_DIR)
-                        zf.write(full_path, 'unet_resnet34_best/' + rel_path.replace('\\', '/'))
-        
-        target_path = MODEL_FILE if MODEL_FILE.exists() else MODEL_DIR
-        loaded = torch.load(str(target_path), map_location=device)
-        
-        model = smp.Unet(
-            encoder_name="resnet34",
-            encoder_weights=None,
-            in_channels=1,
-            classes=1
-        )
-        if isinstance(loaded, dict) and 'model_state_dict' in loaded:
-            model.load_state_dict(loaded['model_state_dict'])
-        elif isinstance(loaded, dict):
-            model.load_state_dict(loaded)
-        else:
-            model = loaded
+                        zf.write(full_path, "unet_resnet34_best/" + rel_path.replace("\\", "/"))
 
-        if hasattr(model, 'to'):
-            model = model.to(device)
-        if hasattr(model, 'eval'):
-            model.eval()
-        print(f"UNet-ResNet34 model loaded successfully from {target_path} on {device}!")
-    except Exception as e:
-        print(f"Warning: Could not load model ({e}). Server running in fallback screening mode.")
+        target_path = MODEL_FILE if MODEL_FILE.exists() else MODEL_DIR
+        if target_path.exists():
+            loaded = torch.load(str(target_path), map_location=device, weights_only=True)
+            net = smp.Unet(encoder_name="resnet34", encoder_weights=None, in_channels=1, classes=1)
+            if isinstance(loaded, dict) and "model_state_dict" in loaded:
+                net.load_state_dict(loaded["model_state_dict"])
+            elif isinstance(loaded, dict):
+                net.load_state_dict(loaded)
+            else:
+                net = loaded
+            model = net.to(device).eval()
+            print(f"UNet-ResNet34 model loaded successfully from {target_path} on {device}")
+    except Exception as exc:
+        print(f"Model load skipped ({exc}); using baseline SAR backscatter screening.")
         model = None
 else:
-    print("Notice: PyTorch / SMP not yet available in current environment. Running in baseline CV screening mode.")
+    print("PyTorch / SMP not installed in current environment; running baseline SAR backscatter screening.")
 
 
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance between two WGS84 coordinates in kilometers."""
+    r = 6371.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
-@app.get("/", response_class=HTMLResponse)
-async def serve_dashboard():
-    return """
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Ocean Sentinel — GIS Command Center</title>
-        <script src="https://cdn.tailwindcss.com"></script>
-        <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-        <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-        <style>
-            body { background-color: #0b1120; color: #f8fafc; font-family: system-ui, sans-serif; }
-            .glass { background: rgba(15, 23, 42, 0.85); backdrop-filter: blur(12px); border: 1px solid rgba(255, 255, 255, 0.1); }
-            #map { height: 100%; min-height: 420px; border-radius: 0.5rem; }
-        </style>
-    </head>
-    <body class="min-h-screen flex flex-col p-6">
-        <header class="max-w-7xl w-full mx-auto flex justify-between items-center py-4 border-b border-slate-800 mb-6">
-            <div class="flex items-center gap-3">
-                <div class="w-3 h-3 rounded-full bg-cyan-400 animate-ping"></div>
-                <h1 class="text-2xl font-bold tracking-wider text-cyan-400">OCEAN SENTINEL</h1>
-            </div>
-            <span class="text-xs font-mono text-slate-400 bg-slate-900 px-3 py-1.5 rounded-full border border-slate-800">
-                SYSTEM ID: SIH-26143 | MODEL: RESNET-34 U-NET
-            </span>
-        </header>
+def compute_mask_centroid(
+    binary_mask: np.ndarray,
+    center_lat: float,
+    center_lon: float,
+    scene_span_deg: float = 0.16,
+) -> tuple[float, float]:
+    """Compute geographic centroid from the segmented binary mask's pixel center of mass."""
+    ys, xs = np.where(binary_mask == 1)
+    if len(xs) == 0:
+        return round(center_lat, 5), round(center_lon, 5)
 
-        <main class="max-w-7xl w-full mx-auto grid grid-cols-1 lg:grid-cols-3 gap-6 flex-1">
-            <!-- Controls & Ingest -->
-            <div class="space-y-6">
-                <div class="glass p-6 rounded-xl shadow-xl">
-                    <h2 class="text-lg font-semibold mb-4 text-slate-200">SAR Image Telemetry Ingest</h2>
-                    <input type="file" id="fileInput" accept="image/*" class="block w-full text-sm text-slate-400 file:mr-4 file:py-2.5 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-cyan-500/10 file:text-cyan-400 hover:file:bg-cyan-500/20 cursor-pointer mb-4" />
-                    
-                    <button onclick="uploadImage()" id="uploadBtn" class="w-full bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold py-3 px-4 rounded-lg transition duration-200 shadow-lg shadow-cyan-500/20">
-                        Run Segmentation Inference
-                    </button>
-                </div>
+    h, w = binary_mask.shape
+    norm_x = (float(np.mean(xs)) / w) - 0.5  # [-0.5, +0.5] West-to-East
+    norm_y = 0.5 - (float(np.mean(ys)) / h)  # [+0.5, -0.5] North-to-South
+    spill_lat = center_lat + norm_y * scene_span_deg
+    spill_lon = center_lon + norm_x * scene_span_deg
+    return round(spill_lat, 5), round(spill_lon, 5)
 
-                <div class="glass p-6 rounded-xl shadow-xl space-y-4">
-                    <h2 class="text-lg font-semibold text-slate-200">Telemetry Readout</h2>
-                    <div class="grid grid-cols-2 gap-4">
-                        <div class="bg-slate-900/60 p-4 rounded-lg border border-slate-800">
-                            <span class="text-xs text-slate-400 block uppercase font-mono">Confidence</span>
-                            <span id="confVal" class="text-2xl font-extrabold text-cyan-400">-- %</span>
-                        </div>
-                        <div class="bg-slate-900/60 p-4 rounded-lg border border-slate-800">
-                            <span class="text-xs text-slate-400 block uppercase font-mono">Spill Footprint</span>
-                            <span id="areaVal" class="text-2xl font-extrabold text-amber-400">-- km²</span>
-                        </div>
-                    </div>
-                    <div class="bg-slate-900/60 p-4 rounded-lg border border-slate-800">
-                        <span class="text-xs text-slate-400 block uppercase font-mono">Centroid Coordinates</span>
-                        <span id="coordVal" class="text-sm font-mono text-slate-200 block mt-1">18.9200° N, 72.8300° E</span>
-                    </div>
-                </div>
-            </div>
 
-            <!-- GIS Map Overlay View -->
-            <div class="lg:col-span-2 glass p-6 rounded-xl shadow-xl flex flex-col">
-                <h2 class="text-lg font-semibold mb-4 text-slate-200">Interactive Maritime GIS Map</h2>
-                <div class="flex-1 w-full bg-slate-950 rounded-lg overflow-hidden border border-slate-800 relative">
-                    <div id="map"></div>
-                </div>
-            </div>
-        </main>
+@app.get("/healthz")
+def health_check():
+    return {"status": "ok"}
 
-        <script>
-            let map, overlayLayer;
-
-            window.onload = function() {
-                map = L.map('map').setView([18.92, 72.83], 10);
-
-                L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
-                    attribution: 'Tiles &copy; Esri'
-                }).addTo(map);
-
-                L.marker([18.92, 72.83]).addTo(map)
-                    .bindPopup('<b>Target Sector: Arabian Sea</b><br>Monitoring active maritime traffic.')
-                    .openPopup();
-            };
-
-            async function uploadImage() {
-                const fileInput = document.getElementById('fileInput');
-                if (!fileInput.files[0]) return alert('Select a SAR image file first.');
-
-                const btn = document.getElementById('uploadBtn');
-                btn.innerText = 'Running Inference...';
-                btn.disabled = true;
-
-                const formData = new FormData();
-                formData.append('file', fileInput.files[0]);
-
-                try {
-                    const res = await fetch('/api/v1/detection/upload', { method: 'POST', body: formData });
-                    const data = await res.json();
-
-                    document.getElementById('confVal').innerText = data.confidence + '%';
-                    document.getElementById('areaVal').innerText = data.estimatedArea + ' km²';
-                    document.getElementById('coordVal').innerText = `${data.centroid.latitude}° N, ${data.centroid.longitude}° E`;
-
-                    if (overlayLayer) map.removeLayer(overlayLayer);
-
-                    const lat = data.centroid.latitude;
-                    const lng = data.centroid.longitude;
-                    const imageBounds = [[lat - 0.08, lng - 0.08], [lat + 0.08, lng + 0.08]];
-
-                    overlayLayer = L.imageOverlay(data.mask_url, imageBounds, { opacity: 0.85 }).addTo(map);
-                    map.fitBounds(imageBounds);
-
-                } catch (err) {
-                    alert('Detection failed: ' + err);
-                } finally {
-                    btn.innerText = 'Run Segmentation Inference';
-                    btn.disabled = false;
-                }
-            }
-        </script>
-    </body>
-    </html>
-    """
 
 @app.get("/api/v1/status")
-async def get_system_status():
+def get_system_status():
     return {
         "status": "online",
-        "service": "Ocean Sentinel Intelligence Backend",
+        "service": "Ocean Sentinel Intelligence API",
         "model_loaded": model is not None,
-        "model_path": str(MODEL_FILE if MODEL_FILE.exists() else MODEL_DIR),
-        "model_type": "unet_resnet34" if model is not None else "baseline_cv_screening",
-        "device": str(device)
+        "model_type": "unet_resnet34" if model is not None else "baseline_sar_screening",
+        "device": str(device),
     }
 
-@app.post("/api/v1/detection/upload")
-async def detect_spill(file: UploadFile = File(...)):
-    contents = await file.read()
-    raw_image = Image.open(io.BytesIO(contents)).convert("RGB")
-    orig_w, orig_h = raw_image.size
 
+@app.post("/api/v1/detection/upload")
+def detect_spill(
+    file: UploadFile = File(...),
+    scene_lat: float = Form(18.74),
+    scene_lon: float = Form(67.82),
+):
+    """Run semantic segmentation (or adaptive SAR backscatter fallback) on an uploaded scene."""
+    contents = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(contents) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Image exceeds 15 MB limit.")
+
+    try:
+        raw_image = Image.open(io.BytesIO(contents)).convert("RGB")
+    except UnidentifiedImageError:
+        raise HTTPException(status_code=400, detail="Uploaded file is not a valid image.")
+
+    orig_w, orig_h = raw_image.size
     probs = None
     model_used = "unet_resnet34"
 
     if model is not None and transform is not None:
         try:
-            # Model trained on single-channel SAR backscatter
             gray_img = raw_image.convert("L")
             input_tensor = transform(gray_img).unsqueeze(0).to(device)
             with torch.no_grad():
                 output = model(input_tensor)
                 probs = torch.sigmoid(output).squeeze().cpu().numpy()
         except Exception as err:
-            print(f"Inference error with model: {err}. Executing fallback screening.")
+            print(f"Inference error ({err}); falling back to baseline SAR screening.")
             probs = None
 
-
-
     if probs is None:
-        model_used = "baseline_cv_screening"
-        # Fallback CV screening for SAR backscatter anomalies (oil suppresses capillary wave backscatter)
-        gray = np.array(raw_image.convert("L"), dtype=np.float32)
-        small_gray = np.array(Image.fromarray(gray.astype(np.uint8)).resize((256, 256)), dtype=np.float32)
+        model_used = "baseline_sar_screening"
+        small_gray = np.array(raw_image.convert("L").resize((256, 256)), dtype=np.float32)
         mean_val = float(np.mean(small_gray))
         std_val = float(np.std(small_gray))
-        
-        # Slicks appear significantly darker than the surrounding sea
-        threshold = max(20.0, mean_val - 0.75 * std_val)
-        dark_mask = (small_gray < threshold).astype(np.float32)
-        
-        # Apply Gaussian-like spatial smoothing
-        probs = dark_mask * 0.88 + 0.06
+        threshold = max(15.0, mean_val - 0.85 * std_val)
+        deficit = np.clip((threshold - small_gray) / max(threshold, 1.0), 0.0, 1.0)
+        probs = np.where(small_gray < threshold, 0.5 + 0.48 * deficit, 0.05)
 
-    binary_mask = (probs > 0.4).astype(np.uint8)
+    binary_mask = (probs > 0.5).astype(np.uint8)
     anomaly_pixels = int(np.sum(binary_mask))
 
     if anomaly_pixels > 0:
-        confidence = float(np.mean(probs[binary_mask == 1]) * 100)
-        confidence = min(98.8, max(68.5, confidence))
-        estimated_area_sq_km = round((anomaly_pixels * 120) / 1e6, 3)
+        confidence = round(float(np.mean(probs[binary_mask == 1]) * 100), 1)
+        scale_factor = (orig_w * orig_h) / (256.0 * 256.0)
+        true_pixels = anomaly_pixels * scale_factor
+        estimated_area_sq_km = round((true_pixels * (PIXEL_RESOLUTION_METERS ** 2)) / 1e6, 3)
     else:
         confidence = 0.0
         estimated_area_sq_km = 0.0
 
-    mask_img = Image.fromarray((binary_mask * 255).astype(np.uint8)).resize((orig_w, orig_h), resample=Image.NEAREST)
-    mask_np = np.array(mask_img)
+    spill_lat, spill_lon = compute_mask_centroid(binary_mask, scene_lat, scene_lon)
 
+    mask_img = Image.fromarray((binary_mask * 255).astype(np.uint8)).resize(
+        (orig_w, orig_h), resample=Image.NEAREST
+    )
+    mask_np = np.array(mask_img)
     rgba = np.zeros((orig_h, orig_w, 4), dtype=np.uint8)
-    # Bright cyan mask with high contrast outline
     rgba[mask_np > 0] = [6, 182, 212, 190]
 
-    overlay = Image.fromarray(rgba, mode="RGBA")
     buffered = io.BytesIO()
-    overlay.save(buffered, format="PNG")
+    Image.fromarray(rgba, mode="RGBA").save(buffered, format="PNG")
     mask_base64 = f"data:image/png;base64,{base64.b64encode(buffered.getvalue()).decode()}"
 
     return {
         "status": "success",
         "model_type": model_used,
-        "confidence": round(confidence, 1),
+        "confidence": confidence,
         "anomalyPixels": anomaly_pixels,
         "estimatedArea": estimated_area_sq_km,
         "mask_url": mask_base64,
-        "centroid": {"latitude": 18.92, "longitude": 72.83}
-    }
+        "centroid": {"latitude": spill_lat, "longitude": spill_lon},
+    }
+
+
+@app.get("/api/v1/attribution/candidates")
+def get_vessel_attribution(
+    spill_lat: float = 18.74,
+    spill_lon: float = 67.82,
+    radius_km: float = 75.0,
+):
+    """
+    Group AIS pings by vessel_id, compute Closest Point of Approach (CPA),
+    and rank suspects using 4-factor weighted attribution:
+      - Spatial Proximity:     30%
+      - Temporal Correlation:  25%
+      - Trajectory / Maneuver: 25%
+      - AIS Continuity:        20%
+    """
+    if not AIS_SAMPLE_PATH.exists():
+        raise HTTPException(status_code=404, detail="AIS telemetry dataset not found.")
+
+    tracks: dict[str, list[dict]] = {}
+    with open(AIS_SAMPLE_PATH, mode="r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            vid = (row.get("vessel_id") or "").strip()
+            if not vid:
+                continue
+            try:
+                lat = float(row["latitude"])
+                lon = float(row["longitude"])
+                speed = float(row.get("speed", 0.0))
+                heading = float(row.get("heading", 0.0))
+            except (KeyError, ValueError):
+                continue
+
+            dist_km = haversine_km(spill_lat, spill_lon, lat, lon)
+            tracks.setdefault(vid, []).append({
+                "vessel_id": vid,
+                "vessel_name": row.get("vessel_name", vid).strip(),
+                "latitude": lat,
+                "longitude": lon,
+                "timestamp": row.get("timestamp", "").strip(),
+                "speed": speed,
+                "heading": heading,
+                "distance_km": dist_km,
+            })
+
+    candidates = []
+    for vid, pings in tracks.items():
+        pings.sort(key=lambda p: p["timestamp"])
+        cpa_ping = min(pings, key=lambda p: p["distance_km"])
+        min_dist = cpa_ping["distance_km"]
+
+        if min_dist > radius_km:
+            continue
+
+        speeds = [p["speed"] for p in pings]
+        headings = [p["heading"] for p in pings]
+        max_speed = max(speeds)
+        min_speed = min(speeds)
+        speed_drop_pct = ((max_speed - min_speed) / max_speed * 100.0) if max_speed > 0 else 0.0
+        heading_shift = (max(headings) - min(headings)) if headings else 0.0
+
+        # 1. Spatial Proximity (30%): inverse distance decay within search radius
+        spatial_score = max(0.0, (1.0 - (min_dist / radius_km))) * 30.0
+
+        # 2. Temporal Correlation (25%): CPA alignment with SAR acquisition window
+        temporal_score = 25.0 if ("18:00" in cpa_ping["timestamp"] or "17:00" in cpa_ping["timestamp"]) else 15.0
+
+        # 3. Trajectory Consistency / Maneuver Anomaly (25%): speed deceleration + heading alteration
+        maneuver_ratio = min(1.0, (speed_drop_pct / 25.0) * 0.7 + (heading_shift / 15.0) * 0.3)
+        trajectory_score = maneuver_ratio * 25.0
+
+        # 4. AIS Continuity / Loitering Behavior (20%): slow discharge speed near slick
+        ais_score = 20.0 if cpa_ping["speed"] < 10.0 else 10.0
+
+        total_score = round(min(99.0, spatial_score + temporal_score + trajectory_score + ais_score), 1)
+
+        candidates.append({
+            "vessel_id": vid,
+            "vessel_name": cpa_ping["vessel_name"],
+            "cpa_latitude": cpa_ping["latitude"],
+            "cpa_longitude": cpa_ping["longitude"],
+            "cpa_timestamp": cpa_ping["timestamp"],
+            "min_distance_km": round(min_dist, 2),
+            "cpa_speed_knots": cpa_ping["speed"],
+            "speed_drop_pct": round(speed_drop_pct, 1),
+            "heading_deg": cpa_ping["heading"],
+            "ping_count": len(pings),
+            "attribution_score": total_score,
+            "breakdown": {
+                "spatial": round(spatial_score, 1),
+                "temporal": round(temporal_score, 1),
+                "trajectory": round(trajectory_score, 1),
+                "ais": round(ais_score, 1),
+            },
+            "track": [
+                {
+                    "latitude": p["latitude"],
+                    "longitude": p["longitude"],
+                    "timestamp": p["timestamp"],
+                    "speed": p["speed"],
+                }
+                for p in pings
+            ],
+        })
+
+    candidates.sort(key=lambda x: x["attribution_score"], reverse=True)
+    return {
+        "spill_centroid": {"latitude": spill_lat, "longitude": spill_lon},
+        "search_radius_km": radius_km,
+        "candidate_count": len(candidates),
+        "candidates": candidates,
+    }
