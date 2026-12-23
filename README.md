@@ -138,7 +138,7 @@ Application available at **`http://localhost:5173`**. *(Windows users can also r
 
 ## 8. Team & Contributions
 
-Built by **Team Omega Squad (ID: 143)** for **Smart India Hackathon (SIH 2026)** (Team Lead: Raunak Rana / [`vermajestic`](https://github.com/vermajestic)).
+Built by **Team Omega Squad (ID: 143)** for **Smart India Hackathon (SIH 2026)** (Team Lead: Anuj Verma / [`vermajestic`](https://github.com/vermajestic)).
 
 ### My Contributions — Lavya Mishra ([`lavyamishra1701`](https://github.com/lavyamishra1701))
 - Architected the FastAPI REST integration layer (`/api/v1/detection/upload`, `/api/v1/attribution/candidates`) and threadpool-isolated inference pipeline.
