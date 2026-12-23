@@ -64,3 +64,83 @@ For mathematical formulations and extended system design, see [docs/architecture
 |  - Adaptive SAR Fallback    |     |  - Deceleration & Heading Shift         |
 |  - WGS84 Mask Centroid      |     |  - 4-Pillar Weighted Suspect Ranking    |
 +-----------------------------+     +-----------------------------------------+
+```
+
+---
+
+## 4. Tech Stack
+
+| Layer | Technologies |
+| :--- | :--- |
+| **Frontend** | React 19, TypeScript, Vite, Tailwind CSS, Lucide Icons, Recharts |
+| **GIS Mapping** | Leaflet, React-Leaflet, Esri ArcGIS World Imagery |
+| **Backend API** | FastAPI, Uvicorn, Python 3.10+ |
+| **ML & Geometry** | PyTorch, Segmentation Models PyTorch (SMP), ResNet-34 U-Net, NumPy, Pillow |
+
+---
+
+## 5. Setup & Local Execution
+
+### Prerequisites
+- **Node.js** (v18+) & **npm**
+- **Python** (v3.10+) & **pip**
+
+### Step 1: Clone & Configure Environment
+```bash
+git clone https://github.com/lavyamishra1701/omegaSquad-OSDv3.git
+cd omegaSquad-OSDv3
+cp .env.example .env
+```
+
+### Step 2: Install Dependencies
+```bash
+# Frontend
+npm install
+
+# Backend
+pip install -r backend/requirements.txt
+```
+
+### Step 3: Run Both Servers
+
+#### Terminal 1 — FastAPI Backend:
+```bash
+uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+```
+API docs available at **`[http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)`**.
+
+#### Terminal 2 — React Frontend:
+```bash
+npm run dev
+```
+Application available at **`http://localhost:5173`**. *(Windows users can also run `start.bat`.)*
+
+---
+
+## 6. Screenshots
+
+### Dashboard & Live Monitoring
+![Dashboard Overview](assets/screenshots/01_dashboard.png)
+![Live Maritime Monitoring](assets/screenshots/03_live_monitoring.png)
+
+### SAR Spill Segmentation & Forensic Attribution
+![SAR Spill Detection](assets/screenshots/04_spill_detection.png)
+![Analytics](assets/screenshots/06_analytics.png)
+
+---
+
+## 7. Demo & Presentation
+
+- **Video Walkthrough:** [Watch on YouTube](https://youtu.be/TVkDQeyfqsU) ([Timestamps](submission/DEMO.md))
+- **Presentation Deck:** [View Slides on Google Drive](https://drive.google.com/file/d/1dDokWenjOo_9_UtP0QbXfINCol6P7-w7/view?usp=sharing) ([Outline](submission/PRESENTATION.md))
+
+---
+
+## 8. Team & Contributions
+
+Built by **Team Omega Squad (ID: 143)** for **Smart India Hackathon (SIH 2026)** (Team Lead: Raunak Rana / [`vermajestic`](https://github.com/vermajestic)).
+
+### My Contributions — Lavya Mishra ([`lavyamishra1701`](https://github.com/lavyamishra1701))
+- Architected the FastAPI REST integration layer (`/api/v1/detection/upload`, `/api/v1/attribution/candidates`) and threadpool-isolated inference pipeline.
+- Implemented multi-timestamp AIS trajectory grouping, Haversine Closest Point of Approach (CPA) calculation, and the 4-pillar behavioral attribution scoring engine.
+- Integrated TypeScript frontend API services (`detectionService.ts`, `attributionService.ts`) with live backend inference and fallback handling.
