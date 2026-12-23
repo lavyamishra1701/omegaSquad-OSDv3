@@ -32,3 +32,6 @@ backend/.venv/
 *.pt
 
 
+
+.env
+backend/.env
